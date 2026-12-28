@@ -1,0 +1,189 @@
+name: Deploy knowledge base
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - .gitignore
+      - README.md
+      - CONTRIBUTING.md
+      - LICENSE
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      force_deploy:
+        description: 'Emergency: force a deployment of main (test and build must still pass)'
+        type: boolean
+        required: true
+        default: false
+
+# No permissions by default; every job requests exactly what it needs.
+permissions: {}
+
+# One constant group (no ref, no event name): at most one run across all
+# events, and a newer run cancels the older one.
+concurrency:
+  group: knowledge-base-pipeline
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: read
+    env:
+      URL_CHECKER_TIMEOUT: ${{ vars.URL_CHECKER_TIMEOUT }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        id: node
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+
+      - name: Cache node_modules
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: node_modules
+          key: ${{ runner.os }}-node-${{ steps.node.outputs.node-version }}-modules-${{ hashFiles('package-lock.json') }}
+
+      - name: Install dependencies
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          # The installer of pagefind 0.12.0 fails on the redirect of its moved
+          # repository. Skip install scripts, run the one of sharp, and fetch the
+          # pagefind binary, verified with the checksum shipped in the package.
+          npm ci --ignore-scripts
+          npm rebuild sharp
+          asset=pagefind_extended-v0.12.0-x86_64-unknown-linux-musl.tar.gz
+          curl -fsSL -o "$RUNNER_TEMP/$asset" \
+            "https://github.com/Pagefind/pagefind/releases/download/v0.12.0/$asset"
+          (cd "$RUNNER_TEMP" && sha256sum -c "$GITHUB_WORKSPACE/node_modules/pagefind/checksums/$asset.sha256")
+          mkdir -p node_modules/pagefind/bin
+          tar -xzf "$RUNNER_TEMP/$asset" -C node_modules/pagefind/bin
+
+      - name: Lint
+        run: npm run lint:all
+
+      # script/ contains one script. The timeout is given in seconds.
+      - name: Check external URLs
+        run: node script/url-checker.js -t "$URL_CHECKER_TIMEOUT"
+
+  build:
+    name: Build
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: read
+      pages: read # configure-pages reads the Pages site settings
+    outputs:
+      site_url: ${{ steps.pages.outputs.base_url }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Configure GitHub Pages
+        id: pages
+        uses: actions/configure-pages@v4
+
+      - name: Set up Node.js
+        id: node
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+
+      - name: Cache node_modules
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: node_modules
+          key: ${{ runner.os }}-node-${{ steps.node.outputs.node-version }}-modules-${{ hashFiles('package-lock.json') }}
+
+      - name: Install dependencies
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          # The installer of pagefind 0.12.0 fails on the redirect of its moved
+          # repository. Skip install scripts, run the one of sharp, and fetch the
+          # pagefind binary, verified with the checksum shipped in the package.
+          npm ci --ignore-scripts
+          npm rebuild sharp
+          asset=pagefind_extended-v0.12.0-x86_64-unknown-linux-musl.tar.gz
+          curl -fsSL -o "$RUNNER_TEMP/$asset" \
+            "https://github.com/Pagefind/pagefind/releases/download/v0.12.0/$asset"
+          (cd "$RUNNER_TEMP" && sha256sum -c "$GITHUB_WORKSPACE/node_modules/pagefind/checksums/$asset.sha256")
+          mkdir -p node_modules/pagefind/bin
+          tar -xzf "$RUNNER_TEMP/$asset" -C node_modules/pagefind/bin
+
+      # Sass runs first: Eleventy copies src/css into _site, so the CSS has to
+      # be compiled before the site is built.
+      - name: Build production site
+        env:
+          PATH_PREFIX: /${{ github.event.repository.name }}/
+        run: |
+          npm run sass:prod
+          npm run eleventy:prod
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    name: Deploy
+    needs: build
+    # Only main is published: pushes to main, or a manual run on main with
+    # force_deploy. Pull requests are tested and built but never deployed.
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' ||
+      (github.event_name == 'workflow_dispatch' && inputs.force_deploy))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pages: write
+      id-token: write
+      issues: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Download built site
+        uses: actions/download-artifact@v4
+        with:
+          name: github-pages
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
+
+      # Runs after a failed deployment too; the job still ends as failed.
+      - name: Create deployment issue
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          DEPLOY_OUTCOME: ${{ steps.deployment.outcome }}
+          PAGE_URL: ${{ steps.deployment.outputs.page_url }}
+          SITE_URL: ${{ needs.build.outputs.site_url }}
+        run: |
+          if [ "$DEPLOY_OUTCOME" = "success" ]; then
+            status="succeeded"
+          else
+            status="failed"
+          fi
+          gh issue create \
+            --title "$(date -u +%F) - Deployment: ${status}" \
+            --body "URL: ${PAGE_URL:-$SITE_URL}"
